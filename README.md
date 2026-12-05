@@ -17,8 +17,8 @@
   <img src="https://img.shields.io/badge/Download-Android%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download for Android" height="42" />
 </a>
 &nbsp;
-<a href="https://github.com/Pongki69/OmniDrop/releases/latest/download/OmniDrop-Windows.zip">
-  <img src="https://img.shields.io/badge/Download-Windows%20ZIP-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="42" />
+<a href="https://github.com/Pongki69/OmniDrop/releases/latest/download/OmniDrop-Setup.exe">
+  <img src="https://img.shields.io/badge/Download-Windows%20Setup-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="42" />
 </a>
 
 </div>
@@ -55,7 +55,7 @@ Pause, resume and retry from the last verified chunk — even after the connecti
 | | Feature | What it does |
 |---|---|---|
 | 📡 | **Nearby radar** | Finds every OmniDrop device on your Wi-Fi automatically. |
-| 🤝 | **Secure pairing** | Pair once by matching a 6-digit code on both screens. |
+| 🤝 | **Easy pairing** | Scan a QR code shown on your PC, or tap the device and approve — works on any phone, camera or not. |
 | 📶 | **Two routes** | Send over the same Wi-Fi, or router-free with **Wi-Fi Direct** (Android). |
 | 📦 | **Huge transfers** | Send files up to **1 TB** each — multi-hour transfers keep going, and resume if interrupted. |
 | 💾 | **Storage check** | The receiver checks free space first; if it won't fit, both sides see exactly how much room is needed. |
@@ -74,7 +74,7 @@ sequenceDiagram
     participant P as 📱 Phone
     participant C as 💻 PC
     P->>C: Discover each other on the local network (mDNS)
-    P->>C: Pair once — both screens show the same 6-digit code
+    P->>C: Pair once — scan the QR code, or tap and approve
     Note over P,C: A shared secret is stored in each device's secure store
     P->>C: Transfer request + mutual authentication (HMAC)
     C-->>P: You approve the incoming files
@@ -91,7 +91,7 @@ Grab the latest build from the **[Releases page](https://github.com/Pongki69/Omn
 | Platform | File | How to install |
 |---|---|---|
 | <img src="https://img.shields.io/badge/-Android-3DDC84?logo=android&logoColor=white" /> | `OmniDrop-Android.apk` | Open the APK and allow installs from your browser or file manager. |
-| <img src="https://img.shields.io/badge/-Windows-0078D4?logo=windows&logoColor=white" /> | `OmniDrop-Windows.zip` | Extract anywhere and run `OmniDrop.exe`. Allow it through the firewall on **private** networks. |
+| <img src="https://img.shields.io/badge/-Windows-0078D4?logo=windows&logoColor=white" /> | `OmniDrop-Setup.exe` | Run the installer — no admin rights needed. Allow OmniDrop through the firewall on **private** networks when asked. |
 
 > [!TIP]
 > Already installed? Open **Settings → Check for updates** and OmniDrop updates itself.
@@ -99,10 +99,18 @@ Grab the latest build from the **[Releases page](https://github.com/Pongki69/Omn
 ### Quick start
 
 1. Install OmniDrop on both devices and connect them to the **same Wi-Fi**.
-2. Open **Radar** and tap the other device — confirm the matching pairing code.
+2. On the PC, click **Pair with QR**; on the phone tap **QR → Scan a code**. No camera? Tap the PC on the Radar and approve on the PC instead.
 3. Tap **Choose files**, then **Send**. Accept on the other device. Done ✨
 
-## 🆕 What's new in 0.2.1
+## 🆕 What's new in 0.2.2
+
+- 📷 **QR pairing** — the PC shows a code, the phone scans it, done. Phones can show codes too. Tap-to-pair still works for phones without a camera.
+- 🧹 **Cleaner pairing** — one waiting screen instead of a code-match prompt; leftover prompts close themselves.
+- 🔁 **Pause & resume fixed** — a resumed transfer updates its entry instead of showing twice.
+- 🪟 **Windows installer** — a single `OmniDrop-Setup.exe` with Start menu shortcut and silent in-app updates.
+- 🏷️ **Real device names** — phones show their model (or your profile name) instead of “localhost”.
+
+## What's new in 0.2.1
 
 - 📦 **Send files up to 1 TB** — no more 20 GB limit or 2-hour cutoff; stalled connections fail fast and resume.
 - 💾 **Storage check** — if the receiving device is short on space, you get a clear popup with how much to free up.
@@ -119,7 +127,7 @@ Grab the latest build from the **[Releases page](https://github.com/Pongki69/Omn
 
 ## 🔐 Security
 
-- **Pairing** uses an X25519 key exchange; you verify a 6-digit code derived from the shared secret.
+- **Pairing** uses an X25519 key exchange. QR codes carry a one-time token and the key fingerprint, so scanning authenticates both devices; tap-to-pair shows a 6-digit code on both screens and needs approval.
 - **Secrets** live in the platform secure store (Android Keystore-backed storage, Windows Credential Manager).
 - **Every transfer** mutually authenticates both devices with HMAC-SHA256, derives a fresh session key with HKDF, and encrypts the file list and each chunk with **AES-256-GCM**.
 - **Tampered or corrupted chunks are rejected**; incoming transfers always need your approval.
@@ -136,14 +144,15 @@ flutter pub get
 flutter test
 flutter build apk --release       # build/app/outputs/flutter-apk/app-release.apk
 flutter build windows --release   # build/windows/x64/runner/Release/
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=X.Y.Z windows\installer\omnidrop.iss   # dist/OmniDrop-Setup.exe
 ```
 
 <details>
 <summary><b>Publishing a new release</b></summary>
 
 1. Bump `version:` in `pubspec.yaml` **and** `lib/app_version.dart` (a test checks they match).
-2. Build both platforms and rename the Windows executable to `OmniDrop.exe` inside `OmniDrop-Windows.zip`.
-3. Create a GitHub release tagged `vX.Y.Z+build` and attach `OmniDrop-Android.apk` and `OmniDrop-Windows.zip`.
+2. Build both platforms, then build the installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`windows/installer/omnidrop.iss`).
+3. Create a GitHub release tagged `vX.Y.Z+build` and attach `OmniDrop-Android.apk` and `OmniDrop-Setup.exe`.
 4. Build Android releases on the same machine so the signing key matches, or in-app updates can't install over the old version.
 
 </details>

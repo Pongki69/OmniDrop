@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/peer.dart';
 import '../services/browser_share_service.dart';
@@ -223,6 +224,7 @@ class _OmniDropHomeState extends State<OmniDropHome> {
   final List<Peer> _peers = [];
   String? _selectedPeerId;
   final Set<String> _clipboardTargetIds = <String>{};
+  final Set<String> _pairingPeerIds = <String>{};
   String? _chatPeerId;
   final Map<String, List<_ChatLine>> _chatHistory = {};
   final Map<String, int> _unreadChatCounts = {};
@@ -698,12 +700,24 @@ class _OmniDropHomeState extends State<OmniDropHome> {
                               ? _usesDirectTransport
                                   ? 'No Wi-Fi Direct devices connected. Open Direct to start or connect a session.'
                                   : 'No OmniDrop devices found on this Wi-Fi network yet.'
-                              : 'Only devices running OmniDrop are shown.'))
+                              : 'Tap a device to pair or send, or pair with a QR code.'))
                 ])),
-            OutlinedButton.icon(
-                onPressed: _inviteAndroid,
-                icon: const Icon(Icons.android),
-                label: const Text('Invite Android'))
+            if (mobile)
+              FilledButton.tonalIcon(
+                  onPressed: _openQrPairing,
+                  icon: const Icon(Icons.qr_code_scanner),
+                  label: const Text('QR'))
+            else ...[
+              FilledButton.tonalIcon(
+                  onPressed: _openQrPairing,
+                  icon: const Icon(Icons.qr_code_2),
+                  label: const Text('Pair with QR')),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                  onPressed: _inviteAndroid,
+                  icon: const Icon(Icons.android),
+                  label: const Text('Invite Android')),
+            ],
           ]),
           const SizedBox(height: 12),
           Align(
@@ -2638,6 +2652,7 @@ class _OmniDropHomeState extends State<OmniDropHome> {
     final preferences = await SharedPreferences.getInstance();
     await preferences.setString(
         'omnidrop_profile_name', name.isEmpty ? Platform.localHostname : name);
+    unawaited(_discovery.refreshLocalName());
     if (mounted) {
       setState(
           () => _profileName = name.isEmpty ? Platform.localHostname : name);
@@ -2669,36 +2684,50 @@ class _OmniDropHomeState extends State<OmniDropHome> {
       await _discovery.respondToPairing(request.id, accept: false);
       return;
     }
-    final accepted = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-              title: Text('Pair with ${request.deviceName}?'),
-              content: Column(mainAxisSize: MainAxisSize.min, children: [
-                const Text(
-                    'Only approve if this code matches the one shown on the other device.'),
-                const SizedBox(height: 18),
-                Text(
-                    '${request.code.substring(0, 3)} ${request.code.substring(3)}',
-                    style: const TextStyle(
-                        fontSize: 34,
-                        letterSpacing: 4,
-                        fontWeight: FontWeight.bold)),
-              ]),
-              actions: [
-                TextButton(
-                    onPressed: () =>
-                        Navigator.of(dialogContext, rootNavigator: true)
-                            .pop(false),
-                    child: const Text('Decline')),
-                FilledButton(
-                    onPressed: () =>
-                        Navigator.of(dialogContext, rootNavigator: true)
-                            .pop(true),
-                    child: const Text('Approve'))
-              ],
-            ));
-    await _discovery.respondToPairing(request.id, accept: accepted == true);
-    if (accepted == true && mounted) {
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final answer = Completer<bool?>();
+    final route = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        icon: const Icon(Icons.phonelink_lock_outlined, size: 32),
+        title: Text('Pair with ${request.deviceName}?'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text(
+              'Approve only if you started pairing on that device and it shows this code.',
+              textAlign: TextAlign.center),
+          const SizedBox(height: 18),
+          Text('${request.code.substring(0, 3)} ${request.code.substring(3)}',
+              style: const TextStyle(
+                  fontSize: 34, letterSpacing: 4, fontWeight: FontWeight.bold)),
+        ]),
+        actions: [
+          TextButton(
+              onPressed: () {
+                if (!answer.isCompleted) answer.complete(false);
+              },
+              child: const Text('Decline')),
+          FilledButton(
+              onPressed: () {
+                if (!answer.isCompleted) answer.complete(true);
+              },
+              child: const Text('Approve'))
+        ],
+      ),
+    );
+    unawaited(navigator.push<void>(route));
+    // Close automatically if the other device cancels, retries, or the
+    // request times out, so stale prompts never pile up.
+    unawaited(request.completed.future.then((_) {
+      if (!answer.isCompleted) answer.complete(null);
+    }));
+    final accepted = await answer.future;
+    if (navigator.mounted && route.isActive) {
+      route.isCurrent ? navigator.pop() : navigator.removeRoute(route);
+    }
+    if (accepted == null) return;
+    await _discovery.respondToPairing(request.id, accept: accepted);
+    if (accepted && mounted) {
       final paired = await request.completed.future
           .timeout(const Duration(seconds: 95), onTimeout: () => false);
       if (!mounted) return;
@@ -2736,84 +2765,65 @@ class _OmniDropHomeState extends State<OmniDropHome> {
       });
       return;
     }
+    // One pairing attempt per device at a time; repeated taps are ignored.
+    if (!_pairingPeerIds.add(peer.id)) return;
+    PairingSession? session;
     try {
-      final session = await _discovery.requestPairing(peer);
-      if (!mounted) {
-        await session.close();
-        return;
-      }
-      final approved = await showDialog<bool>(
-          context: context,
-          barrierDismissible: false,
-          builder: (dialogContext) => AlertDialog(
-                title: Text('Pair with ${peer.name}?'),
-                content: Column(mainAxisSize: MainAxisSize.min, children: [
-                  const Text(
-                      'Compare this verification code with the other device. Approve only if both screens show the same code.'),
-                  const SizedBox(height: 18),
-                  Text(
-                      '${session.code.substring(0, 3)} ${session.code.substring(3)}',
-                      style: const TextStyle(
-                          fontSize: 34,
-                          letterSpacing: 4,
-                          fontWeight: FontWeight.bold)),
-                ]),
-                actions: [
-                  TextButton(
-                      onPressed: () =>
-                          Navigator.of(dialogContext, rootNavigator: true)
-                              .pop(false),
-                      child: const Text('Cancel')),
-                  FilledButton(
-                      onPressed: () =>
-                          Navigator.of(dialogContext, rootNavigator: true)
-                              .pop(true),
-                      child: const Text('Code matches'))
-                ],
-              ));
-      if (approved != true) {
-        await session.confirm(false);
-        await session.close();
-        return;
-      }
-      if (!mounted) {
-        await session.close();
-        return;
-      }
+      session = await _discovery.requestPairing(peer);
+      if (!mounted) return;
+      // Approval happens on the other device. This side just waits, showing
+      // the code so it can be compared, and closes itself when done.
       final navigator = Navigator.of(context, rootNavigator: true);
       final cancelled = Completer<bool>();
-      final route = DialogRoute<bool>(
+      final code = session.code;
+      final route = DialogRoute<void>(
         context: context,
         barrierDismissible: false,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('Pairing device'),
-          content: Text('Waiting for approval on ${peer.name}…'),
+          icon: const Icon(Icons.phonelink_lock_outlined, size: 32),
+          title: Text('Pairing with ${peer.name}'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('Tap Approve on ${peer.name} to finish pairing.',
+                textAlign: TextAlign.center),
+            const SizedBox(height: 18),
+            Text('${code.substring(0, 3)} ${code.substring(3)}',
+                style: const TextStyle(
+                    fontSize: 34,
+                    letterSpacing: 4,
+                    fontWeight: FontWeight.bold)),
+            const SizedBox(height: 6),
+            Text('The same code is shown on ${peer.name}.',
+                textAlign: TextAlign.center,
+                style: Theme.of(dialogContext).textTheme.bodySmall),
+            const SizedBox(height: 18),
+            const LinearProgressIndicator(),
+          ]),
           actions: [
             TextButton(
               onPressed: () {
                 if (!cancelled.isCompleted) cancelled.complete(false);
-                Navigator.of(dialogContext, rootNavigator: true).pop(false);
               },
               child: const Text('Cancel'),
             ),
           ],
         ),
       );
-      final dialogResult = navigator.push<bool>(route);
+      unawaited(navigator.push<void>(route));
       final pairingResult = session
           .confirm(true)
           .timeout(const Duration(seconds: 95))
           .then<bool>((accepted) => accepted, onError: (Object _) => false);
       final paired = await Future.any<bool>([pairingResult, cancelled.future]);
-      if (cancelled.isCompleted) {
-        await session.close();
-        await dialogResult;
+      if (navigator.mounted && route.isActive) {
+        route.isCurrent ? navigator.pop() : navigator.removeRoute(route);
+      }
+      if (cancelled.isCompleted || !mounted) return;
+      if (!paired) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(
+                'Pairing with ${peer.name} was declined or timed out.')));
         return;
       }
-      if (navigator.mounted && route.isActive) navigator.pop<bool>(paired);
-      final dialogAccepted = await dialogResult;
-      await session.close();
-      if (dialogAccepted != true || !mounted) return;
       setState(() {
         final index = _peers.indexWhere((item) => item.id == peer.id);
         if (index != -1) {
@@ -2836,6 +2846,9 @@ class _OmniDropHomeState extends State<OmniDropHome> {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('Could not pair: $error')));
       }
+    } finally {
+      await session?.close();
+      _pairingPeerIds.remove(peer.id);
     }
   }
 
@@ -3065,6 +3078,95 @@ class _OmniDropHomeState extends State<OmniDropHome> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not send to ${peer.name}: $error')));
+    }
+  }
+
+  /// PC: show a pairing QR code. Phone: choose to scan one or show one.
+  Future<void> _openQrPairing() async {
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      await _showMyQrCode();
+      return;
+    }
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.qr_code_scanner),
+            title: const Text('Scan a code'),
+            subtitle: const Text('Point your camera at the code on a PC or phone'),
+            onTap: () => Navigator.pop(sheetContext, 'scan'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.qr_code_2),
+            title: const Text('Show my code'),
+            subtitle: const Text('Let another phone scan this one'),
+            onTap: () => Navigator.pop(sheetContext, 'show'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.touch_app_outlined),
+            title: const Text('No camera? Pair by tapping'),
+            subtitle: const Text(
+                'Tap the device on the Radar, then approve on the other device'),
+            onTap: () => Navigator.pop(sheetContext),
+          ),
+          const SizedBox(height: 8),
+        ]),
+      ),
+    );
+    if (choice == 'scan') await _scanQrCode();
+    if (choice == 'show') await _showMyQrCode();
+  }
+
+  Future<void> _showMyQrCode() async {
+    final pairedName = await showDialog<String>(
+      context: context,
+      builder: (_) => _QrPairingDialog(discovery: _discovery),
+    );
+    if (pairedName != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Paired with $pairedName.')));
+    }
+  }
+
+  Future<void> _scanQrCode() async {
+    final code = await Navigator.of(context).push<String>(
+        MaterialPageRoute(builder: (_) => const _QrScanPage()));
+    if (code == null || !mounted) return;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(children: [
+          SizedBox(
+              width: 24, height: 24, child: CircularProgressIndicator()),
+          SizedBox(width: 20),
+          Expanded(child: Text('Pairing…')),
+        ]),
+      ),
+    );
+    unawaited(navigator.push<void>(route));
+    try {
+      final peer = await _discovery.pairWithQr(code);
+      if (!mounted) return;
+      setState(() {
+        _selectedPeerId = peer.id;
+        _sendFailed = false;
+        _retryTransferId = null;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Paired with ${peer.name}. Choose files to send.')));
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('QR pairing failed: ${error is FormatException ? error.message : error}')));
+      }
+    } finally {
+      if (navigator.mounted && route.isActive) {
+        route.isCurrent ? navigator.pop() : navigator.removeRoute(route);
+      }
     }
   }
 
@@ -3997,6 +4099,226 @@ class _RadioCard extends StatelessWidget {
             child: Text(capability.message)),
         trailing: Text(label, style: TextStyle(color: color, fontSize: 12)),
       ),
+    );
+  }
+}
+
+/// Shows this device's one-time pairing QR code. Closes itself, returning the
+/// device name, as soon as another device scans it and pairs.
+class _QrPairingDialog extends StatefulWidget {
+  const _QrPairingDialog({required this.discovery});
+  final LocalDiscoveryService discovery;
+
+  @override
+  State<_QrPairingDialog> createState() => _QrPairingDialogState();
+}
+
+class _QrPairingDialogState extends State<_QrPairingDialog> {
+  String? _payload;
+  String? _error;
+  DateTime? _expiresAt;
+  Timer? _ticker;
+  StreamSubscription<String>? _paired;
+
+  @override
+  void initState() {
+    super.initState();
+    _paired = widget.discovery.qrPairings.listen((name) {
+      if (mounted) Navigator.of(context).pop(name);
+    });
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh() async {
+    setState(() {
+      _payload = null;
+      _error = null;
+    });
+    try {
+      final payload = await widget.discovery.createQrInvite();
+      if (!mounted) return;
+      setState(() {
+        _payload = payload;
+        _expiresAt = DateTime.now().add(const Duration(minutes: 5));
+      });
+      _ticker?.cancel();
+      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    unawaited(_paired?.cancel() ?? Future<void>.value());
+    widget.discovery.cancelQrInvite();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final remaining = _expiresAt?.difference(DateTime.now());
+    final expired = remaining != null && remaining.isNegative;
+    final Widget body;
+    if (_error != null) {
+      body = Text(_error!, textAlign: TextAlign.center);
+    } else if (_payload == null) {
+      body = const SizedBox(
+          height: 240, child: Center(child: CircularProgressIndicator()));
+    } else {
+      body = Stack(alignment: Alignment.center, children: [
+        AnimatedOpacity(
+          duration: const Duration(milliseconds: 200),
+          opacity: expired ? .12 : 1,
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+                color: Colors.white, borderRadius: BorderRadius.circular(16)),
+            child: QrImageView(
+              data: _payload!,
+              size: 240,
+              backgroundColor: Colors.white,
+              embeddedImage: const AssetImage('assets/brand/omnidrop_icon.png'),
+              embeddedImageStyle: const QrEmbeddedImageStyle(size: Size(44, 44)),
+              errorCorrectionLevel: QrErrorCorrectLevel.H,
+            ),
+          ),
+        ),
+        if (expired)
+          FilledButton.icon(
+              onPressed: _refresh,
+              icon: const Icon(Icons.refresh),
+              label: const Text('New code')),
+      ]);
+    }
+    return AlertDialog(
+      title: const Text('Pair with QR code', textAlign: TextAlign.center),
+      content: SizedBox(
+        width: 320,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text(
+              'On your phone, open OmniDrop → Radar → QR → Scan, and point it at this code.',
+              textAlign: TextAlign.center),
+          const SizedBox(height: 18),
+          body,
+          const SizedBox(height: 12),
+          if (_payload != null && remaining != null)
+            Text(
+                expired
+                    ? 'This code expired.'
+                    : 'Single use · expires in ${remaining.inMinutes}:${(remaining.inSeconds % 60).toString().padLeft(2, '0')}',
+                style: theme.textTheme.bodySmall),
+          const SizedBox(height: 6),
+          Text('No camera? Tap the device on the Radar to pair instead.',
+              textAlign: TextAlign.center, style: theme.textTheme.bodySmall),
+        ]),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close')),
+      ],
+    );
+  }
+}
+
+/// Full-screen camera scanner for pairing codes (phones only).
+class _QrScanPage extends StatefulWidget {
+  const _QrScanPage();
+
+  @override
+  State<_QrScanPage> createState() => _QrScanPageState();
+}
+
+class _QrScanPageState extends State<_QrScanPage> {
+  final MobileScannerController _controller = MobileScannerController(
+      formats: const [BarcodeFormat.qrCode],
+      detectionSpeed: DetectionSpeed.noDuplicates);
+  bool _handled = false;
+  bool _wrongCode = false;
+
+  @override
+  void dispose() {
+    unawaited(_controller.dispose());
+    super.dispose();
+  }
+
+  void _onDetect(BarcodeCapture capture) {
+    if (_handled) return;
+    for (final barcode in capture.barcodes) {
+      final raw = barcode.rawValue;
+      if (raw == null) continue;
+      if (LocalDiscoveryService.isPairingQr(raw)) {
+        _handled = true;
+        Navigator.of(context).pop(raw);
+        return;
+      }
+      if (!_wrongCode) setState(() => _wrongCode = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        title: const Text('Scan pairing code'),
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        actions: [
+          IconButton(
+              tooltip: 'Flashlight',
+              onPressed: () => unawaited(_controller.toggleTorch()),
+              icon: const Icon(Icons.flashlight_on_outlined)),
+        ],
+      ),
+      body: Stack(fit: StackFit.expand, children: [
+        MobileScanner(
+          controller: _controller,
+          onDetect: _onDetect,
+          errorBuilder: (context, error) => Center(
+            child: Padding(
+              padding: const EdgeInsets.all(32),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.no_photography_outlined,
+                    color: Colors.white70, size: 48),
+                const SizedBox(height: 16),
+                const Text(
+                    'The camera is not available.\n\nAllow camera access in Android settings, or go back and tap the device on the Radar to pair without a QR code.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white)),
+              ]),
+            ),
+          ),
+        ),
+        Center(
+          child: Container(
+            width: 250,
+            height: 250,
+            decoration: BoxDecoration(
+              border: Border.all(color: colors.primary, width: 3),
+              borderRadius: BorderRadius.circular(24),
+            ),
+          ),
+        ),
+        Positioned(
+          left: 24,
+          right: 24,
+          bottom: 48,
+          child: Text(
+            _wrongCode
+                ? 'That is not an OmniDrop pairing code.'
+                : 'Point the camera at the QR code on the other device.',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white, fontSize: 16),
+          ),
+        ),
+      ]),
     );
   }
 }

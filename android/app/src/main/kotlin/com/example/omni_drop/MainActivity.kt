@@ -172,6 +172,14 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                     return@setMethodCallHandler
                 }
+                if (call.method == "getDeviceModel") {
+                    val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+                    val model = Build.MODEL
+                    result.success(
+                        if (model.startsWith(manufacturer, ignoreCase = true)) model
+                        else "$manufacturer $model")
+                    return@setMethodCallHandler
+                }
                 if (call.method == "getFreeBytes") {
                     try {
                         var dir = File(call.argument<String>("path") ?: filesDir.path)

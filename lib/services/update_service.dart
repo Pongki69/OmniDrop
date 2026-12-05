@@ -54,9 +54,16 @@ class UpdateService {
       final parsed = parseTag(body['tag_name'] as String? ?? '');
       if (parsed == null || !isNewer(parsed.$1, parsed.$2)) return null;
       final assets = (body['assets'] as List? ?? const []).cast<Map<String, dynamic>>();
-      final wanted = Platform.isAndroid ? '.apk' : '-windows.zip';
-      final asset = assets.where((item) =>
-          (item['name'] as String? ?? '').toLowerCase().endsWith(wanted)).firstOrNull;
+      // Windows prefers the installer; the portable zip is a fallback.
+      final wanted = Platform.isAndroid
+          ? const ['.apk']
+          : const ['-setup.exe', '-windows.zip'];
+      Map<String, dynamic>? asset;
+      for (final suffix in wanted) {
+        asset ??= assets.where((item) => (item['name'] as String? ?? '')
+            .toLowerCase()
+            .endsWith(suffix)).firstOrNull;
+      }
       if (asset == null) return null;
       return AppRelease(
         version: parsed.$1,
@@ -140,7 +147,20 @@ class UpdateService {
     throw UnsupportedError('In-app updates are not available on this platform.');
   }
 
-  Future<void> _installWindows(File zip) async {
+  Future<void> _installWindows(File download) async {
+    if (download.path.toLowerCase().endsWith('.exe')) {
+      // The installer closes OmniDrop, updates it in place and relaunches it.
+      await Process.start(
+          download.path,
+          ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS'],
+          mode: ProcessStartMode.detached);
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      exit(0);
+    }
+    await _installWindowsZip(download);
+  }
+
+  Future<void> _installWindowsZip(File zip) async {
     final installDir = File(Platform.resolvedExecutable).parent.path;
     final exe = Platform.resolvedExecutable;
     final staging = '${zip.parent.path}\\staged';
