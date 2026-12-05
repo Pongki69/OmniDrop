@@ -57,14 +57,16 @@ class MainActivity : FlutterActivity() {
                     acquire()
                 }
             }
-            if (transferWakeLock?.isHeld != true) {
-                val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-                transferWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OmniDrop:transfer").apply {
-                    setReferenceCounted(false)
-                    // Safety net: never hold the CPU awake longer than a long transfer.
-                    acquire(3 * 60 * 60 * 1000L)
-                }
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = transferWakeLock ?: power.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "OmniDrop:transfer").apply {
+                setReferenceCounted(false)
             }
+            transferWakeLock = wakeLock
+            // Progress updates arrive every second or so and push the timeout
+            // forward, so multi-hour transfers stay awake while a stalled or
+            // abandoned one releases the CPU after 10 minutes.
+            wakeLock.acquire(10 * 60 * 1000L)
         } else {
             transferWifiLock?.let { if (it.isHeld) it.release() }
             transferWakeLock?.let { if (it.isHeld) it.release() }
@@ -168,6 +170,16 @@ class MainActivity : FlutterActivity() {
                     getSharedPreferences("omnidrop_runtime", MODE_PRIVATE)
                         .edit().putBoolean("visible", visible).apply()
                     result.success(null)
+                    return@setMethodCallHandler
+                }
+                if (call.method == "getFreeBytes") {
+                    try {
+                        var dir = File(call.argument<String>("path") ?: filesDir.path)
+                        while (!dir.exists() && dir.parentFile != null) dir = dir.parentFile!!
+                        result.success(android.os.StatFs(dir.path).availableBytes)
+                    } catch (error: Exception) {
+                        result.error("FREE_SPACE_FAILED", error.message, null)
+                    }
                     return@setMethodCallHandler
                 }
                 if (call.method == "installUpdate") {

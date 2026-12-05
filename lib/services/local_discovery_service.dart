@@ -27,6 +27,8 @@ class LocalDiscoveryService {
       StreamController.broadcast();
   final StreamController<IncomingTransferProgress> _transferProgress =
       StreamController.broadcast();
+  final StreamController<StorageWarning> _storageWarnings =
+      StreamController.broadcast();
   final StreamController<IncomingChatMessage> _chatMessages =
       StreamController.broadcast();
   final Map<String, PairingRequest> _pendingPairings = {};
@@ -51,6 +53,7 @@ class LocalDiscoveryService {
   Stream<IncomingTransferProgress> get transferProgress =>
       _transferProgress.stream;
   Stream<IncomingChatMessage> get chatMessages => _chatMessages.stream;
+  Stream<StorageWarning> get storageWarnings => _storageWarnings.stream;
 
   Future<void> start() async {
     await stop();
@@ -353,7 +356,7 @@ class LocalDiscoveryService {
         isPaused: () => _pausedTransferIds.contains(transferId),
         chatAttachment: chatAttachment,
         onProgress: onProgress,
-      ).timeout(const Duration(hours: 2));
+      );
     } finally {
       _outgoingTransferSockets.remove(transferId);
       _cancelledTransferIds.remove(transferId);
@@ -639,6 +642,16 @@ class LocalDiscoveryService {
               await _usesDefaultDownloadFolder() && Platform.isAndroid
                   ? (path) => PlatformStorageService().publishedFileExists(path)
                   : null,
+          freeBytes: (folder) => PlatformStorageService().availableBytes(folder),
+          onInsufficientStorage: (offer, required, available) {
+            if (!_storageWarnings.isClosed) {
+              _storageWarnings.add(StorageWarning(
+                  deviceName: offer.deviceName,
+                  fileCount: offer.files.length,
+                  requiredBytes: required,
+                  availableBytes: available));
+            }
+          },
           onProgress: (file, received, complete) {
             if (!_transferProgress.isClosed) {
               latestProgress = IncomingTransferProgress(
@@ -655,7 +668,7 @@ class LocalDiscoveryService {
               _transferProgress.add(latestProgress!);
             }
           },
-        ).timeout(const Duration(hours: 2));
+        );
       } else if (payload['type'] == 'chat_request') {
         isChat = true;
         await TrustedChatProtocol.serve(
@@ -837,6 +850,7 @@ class LocalDiscoveryService {
     await _incomingTransfers.close();
     await _transferProgress.close();
     await _chatMessages.close();
+    await _storageWarnings.close();
   }
 }
 
@@ -882,4 +896,18 @@ class PairingSession {
   final String code;
   final Future<bool> Function(bool approved) confirm;
   final Future<void> Function() close;
+}
+
+/// An incoming transfer was refused because this device is out of space.
+class StorageWarning {
+  const StorageWarning({
+    required this.deviceName,
+    required this.fileCount,
+    required this.requiredBytes,
+    required this.availableBytes,
+  });
+  final String deviceName;
+  final int fileCount;
+  final int requiredBytes;
+  final int availableBytes;
 }

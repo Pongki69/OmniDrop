@@ -57,7 +57,8 @@ Pause, resume and retry from the last verified chunk — even after the connecti
 | 📡 | **Nearby radar** | Finds every OmniDrop device on your Wi-Fi automatically. |
 | 🤝 | **Secure pairing** | Pair once by matching a 6-digit code on both screens. |
 | 📶 | **Two routes** | Send over the same Wi-Fi, or router-free with **Wi-Fi Direct** (Android). |
-| 📦 | **Big transfers** | Multi-file sends up to 20 GB per file, with live speed and time remaining. |
+| 📦 | **Huge transfers** | Send files up to **1 TB** each — multi-hour transfers keep going, and resume if interrupted. |
+| 💾 | **Storage check** | The receiver checks free space first; if it won't fit, both sides see exactly how much room is needed. |
 | ⏯️ | **Pause & resume** | Stop any time and continue exactly where you left off. |
 | ✅ | **You approve** | Incoming files always ask first, then land in `Downloads/OmniDrop`. |
 | 💬 | **Chat & clipboard** | Message paired devices and push copied text between them. |
@@ -101,7 +102,13 @@ Grab the latest build from the **[Releases page](https://github.com/Pongki69/Omn
 2. Open **Radar** and tap the other device — confirm the matching pairing code.
 3. Tap **Choose files**, then **Send**. Accept on the other device. Done ✨
 
-## 🆕 What's new in 0.2.0
+## 🆕 What's new in 0.2.1
+
+- 📦 **Send files up to 1 TB** — no more 20 GB limit or 2-hour cutoff; stalled connections fail fast and resume.
+- 💾 **Storage check** — if the receiving device is short on space, you get a clear popup with how much to free up.
+- 🖼️ **OmniDrop logo** in the app header and About screen.
+
+## What's new in 0.2.0
 
 - 🚀 **Up to ~19× faster transfers** with native encryption (Android `javax.crypto`, Windows CNG) and a pipelined engine.
 - 🧈 **Smooth UI during transfers** — heavy work no longer runs on the UI thread.

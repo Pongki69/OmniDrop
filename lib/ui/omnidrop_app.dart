@@ -234,6 +234,7 @@ class _OmniDropHomeState extends State<OmniDropHome> {
   StreamSubscription<IncomingTransferOffer>? _incomingTransferSubscription;
   StreamSubscription<IncomingTransferProgress>? _transferProgressSubscription;
   StreamSubscription<IncomingChatMessage>? _chatSubscription;
+  StreamSubscription<StorageWarning>? _storageWarningSubscription;
   final Map<String, _TransferProgressItem> _incomingTransferProgress = {};
   DateTime _lastNotificationUpdate = DateTime.fromMillisecondsSinceEpoch(0);
   final UpdateService _updates = UpdateService();
@@ -294,6 +295,8 @@ class _OmniDropHomeState extends State<OmniDropHome> {
     unawaited(_loadNetworkBand());
     unawaited(_startDiscovery());
     unawaited(_checkForUpdates(silent: true));
+    _storageWarningSubscription = _discovery.storageWarnings
+        .listen((warning) => unawaited(_showReceiverStorageWarning(warning)));
   }
 
   Future<void> _loadSendTransport() async {
@@ -384,6 +387,7 @@ class _OmniDropHomeState extends State<OmniDropHome> {
     unawaited(_incomingTransferSubscription?.cancel() ?? Future<void>.value());
     unawaited(_transferProgressSubscription?.cancel() ?? Future<void>.value());
     unawaited(_chatSubscription?.cancel() ?? Future<void>.value());
+    unawaited(_storageWarningSubscription?.cancel() ?? Future<void>.value());
     _chatController.dispose();
     _clipboardController.dispose();
     unawaited(_discovery.dispose());
@@ -2046,7 +2050,7 @@ class _OmniDropHomeState extends State<OmniDropHome> {
             context: context,
             applicationName: 'OmniDrop',
             applicationVersion: appVersionLabel,
-            applicationIcon: Image.asset('assets/brand/omnidrop_logo.png',
+            applicationIcon: Image.asset('assets/brand/omnidrop_icon.png',
                 width: 48, height: 48),
             applicationLegalese: releasesPage,
           ),
@@ -3012,6 +3016,36 @@ class _OmniDropHomeState extends State<OmniDropHome> {
                   : 'Transfer cancelled on both devices.')));
           return;
         }
+        if (error is InsufficientStorageException) {
+          // Nothing was sent; keep the files queued so the user can retry
+          // after freeing space or trim the selection.
+          _publishTransferNotification(
+            active: false,
+            title: 'Not enough storage on ${peer.name}',
+            text: 'Needs ${_formatBytes(error.requiredBytes)}, '
+                '${_formatBytes(error.availableBytes)} free.',
+            progress: 0,
+            force: true,
+          );
+          setState(() {
+            _isSending = false;
+            _activeOutgoingTransferId = null;
+            _retryTransferId = null;
+            _sendFailed = false;
+            _currentTransferFile = null;
+            _currentFileProgress = 0;
+            _currentBytesPerSecond = 0;
+          });
+          await _showStorageDialog(
+            title: 'Not enough storage on ${peer.name}',
+            message:
+                '${peer.name} doesn\'t have room for ${filesBeingSent.length == 1 ? 'this file' : 'these ${filesBeingSent.length} files'}. '
+                'Free up space on that device, or send fewer or smaller files, then try again.',
+            requiredBytes: error.requiredBytes,
+            availableBytes: error.availableBytes,
+          );
+          return;
+        }
         setState(() {
           _isSending = false;
           _activeOutgoingTransferId = null;
@@ -3032,6 +3066,74 @@ class _OmniDropHomeState extends State<OmniDropHome> {
       ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not send to ${peer.name}: $error')));
     }
+  }
+
+  Future<void> _showReceiverStorageWarning(StorageWarning warning) async {
+    if (!mounted) return;
+    _publishTransferNotification(
+      active: false,
+      title: 'Not enough storage',
+      text: 'Could not receive files from ${warning.deviceName}.',
+      progress: 0,
+      force: true,
+    );
+    await _showStorageDialog(
+      title: 'Not enough storage',
+      message:
+          '${warning.deviceName} tried to send you ${warning.fileCount == 1 ? 'a file' : '${warning.fileCount} files'}, '
+          'but this device doesn\'t have enough free space, so the transfer was declined. '
+          'Free up space or choose a download folder on another drive, then ask them to send again.',
+      requiredBytes: warning.requiredBytes,
+      availableBytes: warning.availableBytes,
+    );
+  }
+
+  Future<void> _showStorageDialog({
+    required String title,
+    required String message,
+    required int requiredBytes,
+    required int availableBytes,
+  }) {
+    final shortBy = math.max(0, requiredBytes - availableBytes);
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final colors = Theme.of(dialogContext).colorScheme;
+        Widget row(String label, String value, {Color? color}) => Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Row(children: [
+                Expanded(child: Text(label)),
+                Text(value,
+                    style: TextStyle(
+                        fontWeight: FontWeight.w700, color: color)),
+              ]),
+            );
+        return AlertDialog(
+          icon: Icon(Icons.sd_card_alert_outlined, color: colors.error, size: 32),
+          title: Text(title, textAlign: TextAlign.center),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(message),
+                  const SizedBox(height: 16),
+                  row('Space needed', _formatBytes(requiredBytes)),
+                  row('Space free', _formatBytes(availableBytes)),
+                  const Divider(),
+                  row('Free up at least', _formatBytes(shortBy),
+                      color: colors.error),
+                ]),
+          ),
+          actions: [
+            FilledButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('OK')),
+          ],
+        );
+      },
+    );
   }
 
   void _cancelActiveTransfer() {
@@ -3098,6 +3200,10 @@ class _OmniDropHomeState extends State<OmniDropHome> {
                       const SizedBox(height: 8),
                       Text(
                           '${offer.files.length} file(s) · ${_formatBytes(totalBytes)} total'),
+                      if (offer.availableBytes != null)
+                        Text(
+                            '${_formatBytes(offer.availableBytes!)} free on this device',
+                            style: Theme.of(dialogContext).textTheme.bodySmall),
                     ]),
               ),
               actions: [
@@ -3133,7 +3239,9 @@ class _OmniDropHomeState extends State<OmniDropHome> {
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
     if (bytes < 1024 * 1024 * 1024)
       return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+    if (bytes < 1024 * 1024 * 1024 * 1024)
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+    return '${(bytes / (1024 * 1024 * 1024 * 1024)).toStringAsFixed(2)} TB';
   }
 
   String _formatSpeed(double bytesPerSecond) {
@@ -3147,8 +3255,20 @@ class _Brand extends StatelessWidget {
   const _Brand();
   @override
   Widget build(BuildContext context) => Row(children: [
-        Icon(Icons.bolt, color: Theme.of(context).colorScheme.primary),
-        const SizedBox(width: 6),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.asset(
+            'assets/brand/omnidrop_icon.png',
+            width: 30,
+            height: 30,
+            fit: BoxFit.cover,
+            // Decode at display size instead of the full-resolution logo.
+            cacheWidth: 96,
+            filterQuality: FilterQuality.medium,
+            semanticLabel: 'OmniDrop logo',
+          ),
+        ),
+        const SizedBox(width: 10),
         const Text('OmniDrop',
             style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18))
       ]);
@@ -3833,7 +3953,9 @@ String _formatFileSize(int bytes) {
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
   if (bytes < 1024 * 1024 * 1024)
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  if (bytes < 1024 * 1024 * 1024 * 1024)
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  return '${(bytes / (1024 * 1024 * 1024 * 1024)).toStringAsFixed(2)} TB';
 }
 
 class _RadioCard extends StatelessWidget {

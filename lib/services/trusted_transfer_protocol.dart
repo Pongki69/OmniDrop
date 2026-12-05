@@ -12,12 +12,36 @@ import 'chunk_cipher.dart';
 const int _chunkSize = 1024 * 1024;
 const int _maxManifestFiles = 100;
 
+/// Largest single file accepted (1 TiB).
+const int maxTransferFileBytes = 1024 * 1024 * 1024 * 1024;
+
+/// A transfer may run for many hours, but fails (and can be resumed) if no
+/// data moves for this long.
+const Duration _stallTimeout = Duration(minutes: 2);
+
+Never _stalled() => throw const SocketException(
+    "The connection stalled: no data moved for 2 minutes. Retry to resume.");
+
 class TransferCancelledException implements Exception {
   const TransferCancelledException(this.message);
   final String message;
 
   @override
   String toString() => message;
+}
+
+const int _storageSafetyMargin = 64 * 1024 * 1024;
+
+/// The receiving device does not have room for the offered files.
+class InsufficientStorageException implements Exception {
+  const InsufficientStorageException(
+      {required this.requiredBytes, required this.availableBytes});
+  final int requiredBytes;
+  final int availableBytes;
+
+  @override
+  String toString() =>
+      'The receiving device does not have enough free storage.';
 }
 
 class TransferPausedException implements Exception {
@@ -78,6 +102,9 @@ class TrustedTransferProtocol {
       final key = await _sessionKey(secret, clientNonce, serverNonce);
       final manifest = <Map<String, Object>>[];
       for (final file in files) {
+        if (await file.length() > maxTransferFileBytes) {
+          throw const FormatException('Files larger than 1 TB cannot be sent.');
+        }
         manifest.add({
           'name': file.uri.pathSegments.isEmpty
               ? 'file'
@@ -102,6 +129,15 @@ class TrustedTransferProtocol {
       });
       final decision = await _readResponse(reader,
           timeout: const Duration(minutes: 2, seconds: 15));
+      if (decision['type'] == 'transfer_decision' &&
+          decision['accepted'] != true &&
+          decision['reason'] == 'insufficient_storage' &&
+          decision['required_bytes'] is int &&
+          decision['available_bytes'] is int) {
+        throw InsufficientStorageException(
+            requiredBytes: decision['required_bytes'] as int,
+            availableBytes: decision['available_bytes'] as int);
+      }
       if (decision['type'] != 'transfer_decision' ||
           decision['accepted'] != true) {
         throw const SocketException('The recipient declined this transfer.');
@@ -225,6 +261,9 @@ class TrustedTransferProtocol {
     Future<String> Function(File file, String name)? publishFile,
     Future<bool> Function(String path)? publishedFileExists,
     void Function(IncomingTransferFile file, int received, bool complete)? onProgress,
+    Future<int?> Function(Directory folder)? freeBytes,
+    void Function(IncomingTransferOffer offer, int requiredBytes, int availableBytes)?
+        onInsufficientStorage,
   }) async {
     final deviceId = request['device_id'];
     final name = request['device_name'];
@@ -284,7 +323,7 @@ class TrustedTransferProtocol {
       }
       final fileName = _safeFileName(raw['name'] as String);
       final size = raw['size'] as int;
-      if (size < 0 || size > 20 * 1024 * 1024 * 1024) {
+      if (size < 0 || size > maxTransferFileBytes) {
         throw const FormatException('File size is outside the supported range.');
       }
       files.add(IncomingTransferFile(
@@ -295,19 +334,80 @@ class TrustedTransferProtocol {
         deviceName: name,
         files: List.unmodifiable(files),
         isChatAttachment: manifestContext == 'chat');
+
+    // Refuse up front, with numbers, if the files cannot fit. Otherwise the
+    // transfer would run until the disk filled and then fail vaguely.
+    final folder = await destination();
+    final available = await freeBytes?.call(folder);
+    if (available != null) {
+      final totalBytes = files.fold<int>(0, (sum, file) => sum + file.size);
+      final alreadyReceived = await _existingPartialBytes(folder, transferId, files);
+      // Android copies each finished file into Downloads before deleting the
+      // private copy, so the largest file briefly needs room twice.
+      final publishOverhead = publishFile == null
+          ? 0
+          : files.fold<int>(0, (largest, file) => max(largest, file.size));
+      final required =
+          totalBytes - alreadyReceived + publishOverhead + _storageSafetyMargin;
+      offer.availableBytes = available;
+      if (required > available) {
+        onInsufficientStorage?.call(offer, required, available);
+        await _writeLine(socket, {
+          'type': 'transfer_decision',
+          'accepted': false,
+          'reason': 'insufficient_storage',
+          'required_bytes': required,
+          'available_bytes': available,
+        });
+        return;
+      }
+    }
+
     final accepted = await acceptOffer(offer);
     if (!accepted) {
       await _writeLine(socket, {'type': 'transfer_decision', 'accepted': false});
       return;
     }
 
-    final folder = await destination();
     await folder.create(recursive: true);
     final partialRoot = Directory('${folder.path}${Platform.pathSeparator}.omnidrop_partials');
     await partialRoot.create(recursive: true);
-    await _removeExpiredPartials(partialRoot);
     final transferFolder = Directory(
         '${partialRoot.path}${Platform.pathSeparator}${await _transferToken(transferId)}');
+    _activePartials.add(transferFolder.path);
+    try {
+      await _removeExpiredPartials(partialRoot);
+      await _receiveInto(
+        socket: socket,
+        reader: reader,
+        transferId: transferId,
+        clientNonce: clientNonce,
+        key: key,
+        files: files,
+        folder: folder,
+        transferFolder: transferFolder,
+        publishFile: publishFile,
+        publishedFileExists: publishedFileExists,
+        onProgress: onProgress,
+      );
+    } finally {
+      _activePartials.remove(transferFolder.path);
+    }
+  }
+
+  static Future<void> _receiveInto({
+    required Socket socket,
+    required TransferSocketReader reader,
+    required String transferId,
+    required List<int> clientNonce,
+    required SecretKey key,
+    required List<IncomingTransferFile> files,
+    required Directory folder,
+    required Directory transferFolder,
+    Future<String> Function(File file, String name)? publishFile,
+    Future<bool> Function(String path)? publishedFileExists,
+    void Function(IncomingTransferFile file, int received, bool complete)? onProgress,
+  }) async {
     await transferFolder.create(recursive: true);
     final manifestStamp = jsonEncode([
       for (final file in files)
@@ -369,7 +469,9 @@ class TrustedTransferProtocol {
         try {
           while (received < file.size) {
             final expectedPlain = min(_chunkSize, file.size - received);
-            final encrypted = await reader.readFrame(expectedPlain + 16);
+            final encrypted = await reader
+                .readFrame(expectedPlain + 16)
+                .timeout(_stallTimeout, onTimeout: _stalled);
             final chunkIndex = received ~/ _chunkSize;
             final clear = await cipher.open(
                 encrypted,
@@ -405,7 +507,8 @@ class TrustedTransferProtocol {
         }
         onProgress?.call(file, received, true);
       }
-      final complete = await reader.readJsonLine();
+      final complete =
+          await reader.readJsonLine().timeout(_stallTimeout, onTimeout: _stalled);
       final acceptedReceipt = complete['type'] == 'transfer_complete' &&
           complete['transfer_id'] == transferId;
       if (!acceptedReceipt && completedPaths == null) {
@@ -530,6 +633,27 @@ class TrustedTransferProtocol {
     return (partial, offset);
   }
 
+  /// Bytes already on disk from an interrupted attempt of this transfer, which
+  /// a resume will not need to store again.
+  static Future<int> _existingPartialBytes(
+      Directory folder, String transferId, List<IncomingTransferFile> files) async {
+    final transferFolder = '${folder.path}${Platform.pathSeparator}.omnidrop_partials'
+        '${Platform.pathSeparator}${await _transferToken(transferId)}';
+    var total = 0;
+    for (var i = 0; i < files.length; i++) {
+      final partial = File('$transferFolder${Platform.pathSeparator}'
+          '${i.toString().padLeft(3, '0')}.part');
+      try {
+        if (await partial.exists()) {
+          total += min(await partial.length(), files[i].size);
+        }
+      } on FileSystemException {
+        // Treat unreadable partials as absent.
+      }
+    }
+    return total;
+  }
+
   static Future<String> _transferToken(String transferId) async {
     final digest = await Sha256().hash(utf8.encode(transferId));
     return digest.bytes.take(16)
@@ -537,15 +661,25 @@ class TrustedTransferProtocol {
         .join();
   }
 
+  /// Partial folders of transfers currently being received; never cleaned up.
+  static final Set<String> _activePartials = <String>{};
+
+  /// Deletes abandoned partial transfers. Age is measured from the newest
+  /// write inside the folder (a folder's own timestamp does not change while
+  /// a file in it grows), so a long-running or recently paused multi-hour
+  /// transfer is never removed.
   static Future<void> _removeExpiredPartials(Directory root) async {
     try {
       final now = DateTime.now();
       await for (final entity in root.list(followLinks: false)) {
-        if (entity is Directory) {
-          final modified = await entity.stat().then((stat) => stat.modified);
-          if (now.difference(modified) > const Duration(days: 1)) {
-            await entity.delete(recursive: true);
-          }
+        if (entity is! Directory || _activePartials.contains(entity.path)) continue;
+        var newest = (await entity.stat()).modified;
+        await for (final child in entity.list(followLinks: false)) {
+          final modified = (await child.stat()).modified;
+          if (modified.isAfter(newest)) newest = modified;
+        }
+        if (now.difference(newest) > const Duration(days: 3)) {
+          await entity.delete(recursive: true);
         }
       }
     } on FileSystemException {
@@ -581,6 +715,11 @@ class IncomingTransferOffer {
   final List<IncomingTransferFile> files;
   final bool isChatAttachment;
   final Completer<bool> decision = Completer<bool>();
+
+  /// Free space at the destination when the offer arrived, if known.
+  int? availableBytes;
+
+  int get totalBytes => files.fold<int>(0, (sum, file) => sum + file.size);
 }
 
 class IncomingTransferProgress {
@@ -762,7 +901,8 @@ Future<void> _writeFrame(Socket socket, Uint8List bytes) async {
   socket.add(Uint8List.fromList(
       [(n >> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]));
   socket.add(bytes);
-  await socket.flush();
+  // A receiver that stops reading would otherwise block this forever.
+  await socket.flush().timeout(_stallTimeout, onTimeout: _stalled);
 }
 
 Future<Uint8List> _readFileChunk(RandomAccessFile file, int expected) async {

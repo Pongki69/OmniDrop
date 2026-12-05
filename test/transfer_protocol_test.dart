@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:omni_drop/services/platform_storage_service.dart';
 import 'package:omni_drop/services/trusted_transfer_protocol.dart';
 
 void main() {
@@ -22,7 +23,9 @@ void main() {
     return file;
   }
 
-  Future<Duration> transfer(List<File> files, Directory destination) async {
+  Future<Duration> transfer(List<File> files, Directory destination,
+      {Future<int?> Function(Directory folder)? freeBytes,
+      void Function(IncomingTransferOffer, int, int)? onInsufficientStorage}) async {
     final secret = List<int>.generate(32, (i) => i);
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final served = Completer<void>();
@@ -37,6 +40,8 @@ void main() {
           secretFor: (_) async => secret,
           acceptOffer: (_) async => true,
           destination: () async => destination,
+          freeBytes: freeBytes,
+          onInsufficientStorage: onInsufficientStorage,
         );
         served.complete();
       } catch (error, stack) {
@@ -89,4 +94,38 @@ void main() {
     print('96 MiB in ${elapsed.inMilliseconds} ms = '
         '${(96 / (elapsed.inMicroseconds / 1e6)).toStringAsFixed(0)} MB/s');
   }, timeout: const Timeout(Duration(minutes: 3)));
+
+  test('refuses up front when the receiver lacks storage', () async {
+    final file = await randomFile('too_big.bin', 3 * 1024 * 1024);
+    final destination = Directory('${temp.path}${Platform.pathSeparator}full');
+    int? warnedRequired;
+    await expectLater(
+      transfer([file], destination,
+          freeBytes: (_) async => 10 * 1024 * 1024,
+          onInsufficientStorage: (_, required, available) =>
+              warnedRequired = required),
+      throwsA(isA<InsufficientStorageException>()
+          .having((e) => e.availableBytes, 'available', 10 * 1024 * 1024)
+          .having((e) => e.requiredBytes, 'required',
+              greaterThan(3 * 1024 * 1024))),
+    );
+    expect(warnedRequired, isNotNull);
+    expect(await destination.exists(), isFalse, reason: 'nothing written');
+  });
+
+  test('accepts when storage is sufficient', () async {
+    final file = await randomFile('fits.bin', 1024 * 1024 + 5);
+    final destination = Directory('${temp.path}${Platform.pathSeparator}roomy');
+    await transfer([file], destination,
+        freeBytes: (_) async => 10 * 1024 * 1024 * 1024);
+    final received = File(
+        '${destination.path}${Platform.pathSeparator}${file.uri.pathSegments.last}');
+    expect(await received.readAsBytes(), await file.readAsBytes());
+  });
+
+  test('reads real free space on this machine', () async {
+    final free = await PlatformStorageService()
+        .availableBytes(Directory('${temp.path}${Platform.pathSeparator}missing'));
+    if (Platform.isWindows) expect(free, greaterThan(0));
+  });
 }
