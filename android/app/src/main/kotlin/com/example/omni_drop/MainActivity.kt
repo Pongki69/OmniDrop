@@ -8,13 +8,22 @@ import android.net.wifi.aware.WifiAwareManager
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
+import androidx.core.content.FileProvider
+import java.io.File
+import javax.crypto.AEADBadTagException
+import javax.crypto.spec.SecretKeySpec
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -28,6 +37,107 @@ class MainActivity : FlutterActivity() {
     private val storagePickerRequest = 9215
     private var wifiP2pManager: WifiP2pManager? = null
     private var wifiP2pChannel: WifiP2pManager.Channel? = null
+    private var transferWifiLock: WifiManager.WifiLock? = null
+    private var transferWakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * Keeps Wi-Fi out of power-save mode and the CPU awake while a transfer is
+     * running. Without this Android batches Wi-Fi packets, which caps phone
+     * throughput and can stall transfers when the screen turns off.
+     */
+    private fun setTransferLocks(active: Boolean) {
+        if (active) {
+            if (transferWifiLock?.isHeld != true) {
+                val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                transferWifiLock = wifi.createWifiLock(mode, "OmniDrop:transfer").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            if (transferWakeLock?.isHeld != true) {
+                val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                transferWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OmniDrop:transfer").apply {
+                    setReferenceCounted(false)
+                    // Safety net: never hold the CPU awake longer than a long transfer.
+                    acquire(3 * 60 * 60 * 1000L)
+                }
+            }
+        } else {
+            transferWifiLock?.let { if (it.isHeld) it.release() }
+            transferWakeLock?.let { if (it.isHeld) it.release() }
+            transferWifiLock = null
+            transferWakeLock = null
+        }
+    }
+
+    override fun onDestroy() {
+        setTransferLocks(false)
+        super.onDestroy()
+    }
+
+    /** AES-256-GCM for transfer chunks, served on a background task queue. */
+    private fun registerChunkCipher(messenger: BinaryMessenger) {
+        val queue = messenger.makeBackgroundTaskQueue(
+            BinaryMessenger.TaskQueueOptions().setIsSerial(false))
+        MethodChannel(messenger, "com.omnidrop/chunk_cipher", StandardMethodCodec.INSTANCE, queue)
+            .setMethodCallHandler { call, result ->
+                if (call.method == "ping") {
+                    result.success(true)
+                    return@setMethodCallHandler
+                }
+                val encrypt = when (call.method) {
+                    "seal" -> true
+                    "open" -> false
+                    else -> {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
+                }
+                try {
+                    val key = call.argument<ByteArray>("key")!!
+                    val nonce = call.argument<ByteArray>("nonce")!!
+                    val aad = call.argument<ByteArray>("aad")!!
+                    val data = call.argument<ByteArray>("data")!!
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE,
+                        SecretKeySpec(key, "AES"),
+                        GCMParameterSpec(128, nonce),
+                    )
+                    if (aad.isNotEmpty()) cipher.updateAAD(aad)
+                    result.success(cipher.doFinal(data))
+                } catch (error: AEADBadTagException) {
+                    result.error("AUTH_FAILED", "Chunk authentication failed.", null)
+                } catch (error: Exception) {
+                    result.error("CIPHER_FAILED", error.message ?: "Chunk cipher failed.", null)
+                }
+            }
+    }
+
+    /** Opens the system installer for a downloaded update APK. */
+    private fun installUpdate(path: String, result: MethodChannel.Result) {
+        val apk = File(path)
+        if (!apk.exists() || apk.parentFile?.canonicalPath != File(cacheDir, "updates").canonicalPath) {
+            result.error("INVALID_UPDATE", "The downloaded update could not be found.", null)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")))
+            result.success("permission")
+            return
+        }
+        val uri = FileProvider.getUriForFile(this, "$packageName.updates", apk)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+        result.success("started")
+    }
 
     override fun onPause() {
         if (!isChangingConfigurations &&
@@ -46,6 +156,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        registerChunkCipher(flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.omnidrop/direct_radio")
             .setMethodCallHandler { call, result ->
                 if (call.method == "requestStartupPermissions") {
@@ -59,8 +170,15 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                     return@setMethodCallHandler
                 }
+                if (call.method == "installUpdate") {
+                    val path = call.argument<String>("path")
+                    if (path == null) result.error("INVALID_UPDATE", "Missing update file.", null)
+                    else installUpdate(path, result)
+                    return@setMethodCallHandler
+                }
                 if (call.method == "updateTransferNotification") {
                     val active = call.argument<Boolean>("active") ?: true
+                    setTransferLocks(active)
                     val title = call.argument<String>("title") ?: "OmniDrop transfer"
                     val text = call.argument<String>("text") ?: "Transferring files"
                     val progress = call.argument<Int>("progress") ?: -1

@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+
+import 'chunk_cipher.dart';
 
 const int _chunkSize = 1024 * 1024;
 const int _maxManifestFiles = 100;
@@ -115,7 +119,9 @@ class TrustedTransferProtocol {
         remoteResponseReady = true;
         Error.throwWithStackTrace(error, stackTrace);
       });
-      unawaited(remoteResponse.then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+      unawaited(_guard(remoteResponse));
+      final cipher = await ChunkCipher.create(await key.extractBytes());
+      try {
       for (var fileIndex = 0; fileIndex < files.length; fileIndex++) {
         if (isPaused?.call() == true) throw const TransferPausedException();
         if (isCancelled?.call() == true) {
@@ -129,28 +135,36 @@ class TrustedTransferProtocol {
         }
         onProgress?.call(manifest[fileIndex]['name']! as String, sent, total);
         final handle = await files[fileIndex].open(mode: FileMode.read);
+        // Read + encrypt of the next chunk runs while the current one is on
+        // the wire, so disk, crypto and network work overlap.
+        Future<Uint8List>? pending;
+        Future<Uint8List> prepare(int offset) async {
+          final length = min(_chunkSize, total - offset);
+          final chunk = await _readFileChunk(handle, length);
+          if (chunk.length != length) {
+            throw const FileSystemException('File changed during transfer.');
+          }
+          final chunkIndex = offset ~/ _chunkSize;
+          return cipher.seal(
+              chunk,
+              _nonce(clientNonce, ((fileIndex + 1) << 32) | (chunkIndex + 1)),
+              utf8.encode('$fileIndex:$offset'));
+        }
+
         try {
           await handle.setPosition(sent);
+          if (sent < total) pending = _guard(prepare(sent));
           while (sent < total) {
             if (isPaused?.call() == true) throw const TransferPausedException();
             if (isCancelled?.call() == true) {
               throw const TransferCancelledException('Transfer cancelled.');
             }
-            if (isPaused?.call() == true) throw const TransferPausedException();
-            final chunk = await _readFileChunk(handle, min(_chunkSize, total - sent));
-            if (chunk.length != min(_chunkSize, total - sent)) {
-              throw const FileSystemException('File changed during transfer.');
-            }
-            final chunkIndex = sent ~/ _chunkSize;
-            final nonce = _nonce(clientNonce,
-                ((fileIndex + 1) << 32) | (chunkIndex + 1));
-            final box = await _aes.encrypt(chunk,
-                secretKey: key,
-                nonce: nonce,
-                aad: utf8.encode('$fileIndex:$sent'));
-            final encrypted = <int>[...box.cipherText, ...box.mac.bytes];
-            await _writeFrame(socket, encrypted);
-            sent += chunk.length;
+            final sealed = await pending!;
+            pending = null;
+            final next = sent + sealed.length - ChunkCipher.tagLength;
+            if (next < total) pending = _guard(prepare(next));
+            await _writeFrame(socket, sealed);
+            sent = next;
             onProgress?.call(manifest[fileIndex]['name']! as String, sent, total);
             if (isCancelled?.call() == true) {
               throw const TransferCancelledException('Transfer cancelled.');
@@ -168,8 +182,18 @@ class TrustedTransferProtocol {
             }
           }
         } finally {
+          // The file handle allows one operation at a time; let an in-flight
+          // read finish before closing it.
+          if (pending != null) {
+            try {
+              await pending;
+            } catch (_) {}
+          }
           await handle.close();
         }
+      }
+      } finally {
+        cipher.dispose();
       }
       await _writeLine(socket, {
         'type': 'transfer_complete',
@@ -326,6 +350,7 @@ class TrustedTransferProtocol {
       'accepted': true,
       'resume_offsets': resumeOffsets,
     });
+    final cipher = await ChunkCipher.create(await key.extractBytes());
     try {
       for (var fileIndex = 0; fileIndex < files.length; fileIndex++) {
         final file = files[fileIndex];
@@ -338,33 +363,44 @@ class TrustedTransferProtocol {
         final handle = await partialFiles[fileIndex].open(mode: FileMode.append);
         await handle.setPosition(received);
         var chunksSinceFlush = 0;
+        // The disk write of one chunk overlaps with receiving and decrypting
+        // the next; the socket keeps buffering in the reader meanwhile.
+        Future<void>? pendingWrite;
         try {
           while (received < file.size) {
             final expectedPlain = min(_chunkSize, file.size - received);
             final encrypted = await reader.readFrame(expectedPlain + 16);
             final chunkIndex = received ~/ _chunkSize;
-            final nonce = _nonce(clientNonce,
-                ((fileIndex + 1) << 32) | (chunkIndex + 1));
-            final clear = await _aes.decrypt(
-                SecretBox(encrypted.sublist(0, encrypted.length - 16),
-                    nonce: nonce,
-                    mac: Mac(encrypted.sublist(encrypted.length - 16))),
-                secretKey: key,
-                aad: utf8.encode('$fileIndex:$received'));
+            final clear = await cipher.open(
+                encrypted,
+                _nonce(clientNonce, ((fileIndex + 1) << 32) | (chunkIndex + 1)),
+                utf8.encode('$fileIndex:$received'));
             if (clear.length != expectedPlain) {
               throw const FormatException('Encrypted chunk size did not match.');
             }
-            await handle.writeFrom(clear);
+            if (pendingWrite != null) await pendingWrite;
+            pendingWrite = _guard(handle.writeFrom(clear));
             received += clear.length;
             chunksSinceFlush++;
-            if (chunksSinceFlush >= 8) {
+            if (chunksSinceFlush >= 32) {
+              await pendingWrite;
+              pendingWrite = null;
               await handle.flush();
               chunksSinceFlush = 0;
             }
             onProgress?.call(file, received, false);
           }
+          if (pendingWrite != null) {
+            await pendingWrite;
+            pendingWrite = null;
+          }
           await handle.flush();
         } finally {
+          if (pendingWrite != null) {
+            try {
+              await pendingWrite;
+            } catch (_) {}
+          }
           await handle.close();
         }
         onProgress?.call(file, received, true);
@@ -389,10 +425,10 @@ class TrustedTransferProtocol {
         }));
       }
       await _writeLine(socket, {'type': 'transfer_receipt', 'accepted': acceptedReceipt});
-    } catch (_) {
+    } finally {
       // Verified complete chunks stay in the hidden partial directory so a
       // retry can continue from the last durable boundary.
-      rethrow;
+      cipher.dispose();
     }
   }
 
@@ -428,10 +464,10 @@ class TrustedTransferProtocol {
   static List<int> _randomBytes(int length) =>
       List<int>.generate(length, (_) => Random.secure().nextInt(256));
 
-  static List<int> _nonce(List<int> prefix, int counter) => <int>[
+  static Uint8List _nonce(List<int> prefix, int counter) => Uint8List.fromList([
         ...prefix.take(4),
         for (var shift = 56; shift >= 0; shift -= 8) (counter >> shift) & 0xff,
-      ];
+      ]);
 
   static bool _constantTimeEquals(List<int> a, List<int> b) {
     if (a.length != b.length) return false;
@@ -571,56 +607,149 @@ class IncomingTransferProgress {
   final bool isDirect;
 }
 
+/// Buffered reader over a socket. It keeps receiving while the caller decrypts
+/// or writes to disk (up to [_highWater] bytes), and hands out byte ranges
+/// without per-byte copies.
 class TransferSocketReader {
-  TransferSocketReader(this.socket) : _iterator = StreamIterator<List<int>>(socket);
-  final Socket socket;
-  final StreamIterator<List<int>> _iterator;
-  final List<int> _buffer = [];
+  TransferSocketReader(this.socket) {
+    _subscription = socket.listen(_onData,
+        onError: _onError, onDone: _onDone, cancelOnError: true);
+  }
 
-  Future<int?> _takeByte() async {
-    while (_buffer.isEmpty) {
-      if (!await _iterator.moveNext()) return null;
-      _buffer.addAll(_iterator.current);
+  static const int _highWater = 8 * 1024 * 1024;
+  final Socket socket;
+  late final StreamSubscription<Uint8List> _subscription;
+  final ListQueue<Uint8List> _chunks = ListQueue<Uint8List>();
+  int _offset = 0;
+  int _buffered = 0;
+  bool _done = false;
+  bool _paused = false;
+  Object? _error;
+  StackTrace? _errorStack;
+  Completer<void>? _waiter;
+
+  void _onData(Uint8List data) {
+    if (data.isEmpty) return;
+    _chunks.add(data);
+    _buffered += data.length;
+    if (_buffered >= _highWater && !_paused) {
+      _paused = true;
+      _subscription.pause();
     }
-    return _buffer.removeAt(0);
+    _wake();
+  }
+
+  void _onError(Object error, StackTrace stackTrace) {
+    _error = error;
+    _errorStack = stackTrace;
+    _done = true;
+    _wake();
+  }
+
+  void _onDone() {
+    _done = true;
+    _wake();
+  }
+
+  void _wake() {
+    final waiter = _waiter;
+    _waiter = null;
+    waiter?.complete();
+  }
+
+  void _throwIfFailed() {
+    final error = _error;
+    if (error != null) Error.throwWithStackTrace(error, _errorStack!);
+  }
+
+  /// Waits for more bytes. Returns false once the connection has closed.
+  Future<bool> _fill() async {
+    _throwIfFailed();
+    if (_done) return false;
+    if (_paused) {
+      _paused = false;
+      _subscription.resume();
+    }
+    await (_waiter ??= Completer<void>()).future;
+    _throwIfFailed();
+    return _chunks.isNotEmpty || !_done;
+  }
+
+  void _advance(int count) {
+    _offset += count;
+    _buffered -= count;
+    if (_offset == _chunks.first.length) {
+      _chunks.removeFirst();
+      _offset = 0;
+    }
+    if (_paused && _buffered < _highWater ~/ 2) {
+      _paused = false;
+      _subscription.resume();
+    }
   }
 
   Future<String> readLine() async {
-    final bytes = <int>[];
-    while (bytes.length <= 65536) {
-      final byte = await _takeByte();
-      if (byte == null) throw const SocketException('Connection closed unexpectedly.');
-      if (byte == 10) return utf8.decode(bytes).replaceFirst(RegExp(r'\r$'), '');
-      bytes.add(byte);
+    final line = BytesBuilder(copy: false);
+    while (true) {
+      while (_chunks.isNotEmpty) {
+        final chunk = _chunks.first;
+        final newline = chunk.indexOf(10, _offset);
+        final end = newline < 0 ? chunk.length : newline;
+        line.add(Uint8List.sublistView(chunk, _offset, end));
+        if (line.length > 65536) {
+          throw const FormatException('Protocol message is too large.');
+        }
+        _advance(end - _offset + (newline < 0 ? 0 : 1));
+        if (newline >= 0) {
+          return utf8.decode(line.takeBytes()).replaceFirst(RegExp(r'\r$'), '');
+        }
+      }
+      if (!await _fill()) {
+        throw const SocketException('Connection closed unexpectedly.');
+      }
     }
-    throw const FormatException('Protocol message is too large.');
   }
 
   Future<Map<String, dynamic>> readJsonLine() async =>
       jsonDecode(await readLine()) as Map<String, dynamic>;
 
-  Future<List<int>> readExact(int count) async {
-    final result = <int>[];
-    while (result.length < count) {
-      if (_buffer.isEmpty) {
-        if (!await _iterator.moveNext()) throw const SocketException('Connection closed during transfer.');
-        _buffer.addAll(_iterator.current);
+  Future<Uint8List> readExact(int count) async {
+    final result = Uint8List(count);
+    var filled = 0;
+    while (filled < count) {
+      if (_chunks.isEmpty) {
+        if (!await _fill()) {
+          throw const SocketException('Connection closed during transfer.');
+        }
+        continue;
       }
-      final take = min(count - result.length, _buffer.length);
-      result.addAll(_buffer.getRange(0, take));
-      _buffer.removeRange(0, take);
+      final chunk = _chunks.first;
+      final take = min(count - filled, chunk.length - _offset);
+      result.setRange(filled, filled + take, chunk, _offset);
+      filled += take;
+      _advance(take);
     }
     return result;
   }
 
-  Future<List<int>> readFrame(int expectedMax) async {
+  Future<Uint8List> readFrame(int expectedMax) async {
     final header = await readExact(4);
     final length = (header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3];
     if (length < 16 || length > expectedMax) throw const FormatException('Invalid encrypted chunk frame.');
     return readExact(length);
   }
 
-  Future<void> close() => _iterator.cancel();
+  Future<void> close() async {
+    _done = true;
+    _wake();
+    await _subscription.cancel();
+  }
+}
+
+/// Marks a future's error as handled now; awaiting it later still throws.
+Future<T> _guard<T>(Future<T> future) {
+  future.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+  return future;
 }
 
 Future<void> _writeLine(Socket socket, Map<String, Object?> value) async {
@@ -628,19 +757,22 @@ Future<void> _writeLine(Socket socket, Map<String, Object?> value) async {
   await socket.flush();
 }
 
-Future<void> _writeFrame(Socket socket, List<int> bytes) async {
+Future<void> _writeFrame(Socket socket, Uint8List bytes) async {
   final n = bytes.length;
-  socket.add([(n >> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+  socket.add(Uint8List.fromList(
+      [(n >> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]));
   socket.add(bytes);
   await socket.flush();
 }
 
-Future<List<int>> _readFileChunk(RandomAccessFile file, int expected) async {
-  final bytes = <int>[];
+Future<Uint8List> _readFileChunk(RandomAccessFile file, int expected) async {
+  final first = await file.read(expected);
+  if (first.length == expected || first.isEmpty) return first;
+  final bytes = BytesBuilder(copy: false)..add(first);
   while (bytes.length < expected) {
     final part = await file.read(expected - bytes.length);
     if (part.isEmpty) break;
-    bytes.addAll(part);
+    bytes.add(part);
   }
-  return bytes;
+  return bytes.takeBytes();
 }

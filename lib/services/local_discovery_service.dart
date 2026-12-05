@@ -34,6 +34,8 @@ class LocalDiscoveryService {
   final Set<String> _pausedTransferIds = {};
   final Map<String, Socket> _incomingTransferSockets = {};
   final Set<String> _cancelledTransferIds = {};
+  final Map<String, List<String>> _serviceAddresses = {};
+  final Map<String, String> _inboundAddresses = {};
   final PairingKeyStore _keyStore = PairingKeyStore();
   BonsoirBroadcast? _broadcast;
   BonsoirDiscovery? _discovery;
@@ -117,12 +119,16 @@ class LocalDiscoveryService {
         DeviceKind.values.where((value) => value.name == kindName);
     final kind =
         matchingKinds.isEmpty ? DeviceKind.desktop : matchingKinds.first;
+    _serviceAddresses[deviceId] = service.hostAddresses
+        .where((address) =>
+            InternetAddress.tryParse(address)?.type == InternetAddressType.IPv4)
+        .toList();
     _peersByService[service.name] = Peer(
       id: deviceId,
       name:
           deviceName == null || deviceName.isEmpty ? service.name : deviceName,
       kind: kind,
-      address: service.hostAddress,
+      address: _preferredAddress(service.hostAddresses),
       port: service.port,
       trusted: (await SharedPreferences.getInstance())
               .getStringList('omnidrop_trusted_devices')
@@ -323,8 +329,8 @@ class LocalDiscoveryService {
     }
     late final Socket socket;
     try {
-      socket = await Socket.connect(address, port,
-          timeout: const Duration(seconds: 8));
+      socket = await _connectToPeer(peer, address, port,
+          isCancelled: () => _cancelledTransferIds.contains(transferId));
     } catch (_) {
       _cancelledTransferIds.remove(transferId);
       rethrow;
@@ -354,6 +360,50 @@ class LocalDiscoveryService {
       _pausedTransferIds.remove(transferId);
       socket.destroy();
     }
+  }
+
+  /// The listener is IPv4-only, so an IPv4 address is always the safest pick.
+  /// mDNS often lists an IPv6 link-local address first, which made sends to a
+  /// PC fail intermittently depending on resolution order.
+  static String? _preferredAddress(List<String> addresses) {
+    for (final address in addresses) {
+      if (InternetAddress.tryParse(address)?.type == InternetAddressType.IPv4) {
+        return address;
+      }
+    }
+    return addresses.firstOrNull;
+  }
+
+  /// Connects to a peer, trying every known address and retrying briefly, so a
+  /// momentary Wi-Fi hiccup or a stale mDNS record does not fail the send.
+  Future<Socket> _connectToPeer(Peer peer, String address, int port,
+      {bool Function()? isCancelled}) async {
+    final candidates = <String>{
+      address,
+      if (!peer.isDirect) ...?_serviceAddresses[peer.id],
+      if (_inboundAddresses[peer.id] case final seen?) seen,
+    }.where((value) =>
+        InternetAddress.tryParse(value)?.type != InternetAddressType.IPv6 ||
+        value == address).toList();
+    Object? lastError;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      for (final candidate in candidates) {
+        if (isCancelled?.call() == true) {
+          throw const SocketException('Transfer cancelled.');
+        }
+        try {
+          final socket = await Socket.connect(candidate, port,
+              timeout: Duration(seconds: attempt == 0 ? 5 : 8));
+          socket.setOption(SocketOption.tcpNoDelay, true);
+          return socket;
+        } on SocketException catch (error) {
+          lastError = error;
+        }
+      }
+      await Future<void>.delayed(Duration(milliseconds: 400 * (attempt + 1)));
+    }
+    throw lastError ??
+        const SocketException('This device is no longer reachable.');
   }
 
   void cancelTransfer(String transferId) {
@@ -393,8 +443,7 @@ class LocalDiscoveryService {
     if (encoded == null)
       throw StateError(
           'The secure pairing key is missing. Pair this device again.');
-    final socket = await Socket.connect(address, port,
-        timeout: const Duration(seconds: 8));
+    final socket = await _connectToPeer(peer, address, port);
     try {
       await TrustedChatProtocol.send(
         socket: socket,
@@ -511,6 +560,15 @@ class LocalDiscoveryService {
     try {
       final payload =
           await reader.readJsonLine().timeout(const Duration(seconds: 10));
+      // Remember where paired devices reach us from: a fallback route when
+      // their mDNS record is stale. Connections are still authenticated.
+      final claimedId = payload['device_id'];
+      if (claimedId is String &&
+          (payload['type'] == 'transfer_request' ||
+              payload['type'] == 'chat_request') &&
+          socket.remoteAddress.type == InternetAddressType.IPv4) {
+        _inboundAddresses[claimedId] = socket.remoteAddress.address;
+      }
       if (payload['type'] == 'direct_identity_request') {
         final deviceId = payload['device_id'];
         final deviceName = payload['device_name'];

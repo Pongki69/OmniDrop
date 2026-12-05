@@ -15,6 +15,8 @@ import '../services/local_discovery_service.dart';
 import '../services/direct_radio_service.dart';
 import '../services/trusted_transfer_protocol.dart';
 import '../services/platform_storage_service.dart';
+import '../services/update_service.dart';
+import '../app_version.dart';
 
 enum _SendTransport { sameWifi, wifiDirect }
 
@@ -234,6 +236,10 @@ class _OmniDropHomeState extends State<OmniDropHome> {
   StreamSubscription<IncomingChatMessage>? _chatSubscription;
   final Map<String, _TransferProgressItem> _incomingTransferProgress = {};
   DateTime _lastNotificationUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+  final UpdateService _updates = UpdateService();
+  AppRelease? _availableUpdate;
+  bool _checkingUpdate = false;
+  double? _updateProgress;
 
   @override
   void initState() {
@@ -287,6 +293,7 @@ class _OmniDropHomeState extends State<OmniDropHome> {
     unawaited(_loadTransferRecords());
     unawaited(_loadNetworkBand());
     unawaited(_startDiscovery());
+    unawaited(_checkForUpdates(silent: true));
   }
 
   Future<void> _loadSendTransport() async {
@@ -510,7 +517,9 @@ class _OmniDropHomeState extends State<OmniDropHome> {
                           icon: Icon(Icons.settings_outlined),
                           label: 'Settings'),
                     ]),
-          floatingActionButton: desktop || _tab == 4
+          floatingActionButton: desktop ||
+                  _tab == 4 ||
+                  (_tab == 0 && _selectedRoutePeer != null)
               ? null
               : FloatingActionButton.extended(
                   onPressed: _pickFiles,
@@ -741,9 +750,13 @@ class _OmniDropHomeState extends State<OmniDropHome> {
                       return Stack(
                         alignment: Alignment.center,
                         children: [
-                          _RadarPulse(
-                            diameter: diameter,
-                            color: colorScheme.primary,
+                          // Isolate the always-running pulse so it does not
+                          // repaint the rest of the screen every frame.
+                          RepaintBoundary(
+                            child: _RadarPulse(
+                              diameter: diameter,
+                              color: colorScheme.primary,
+                            ),
                           ),
                           Container(
                             width: 92,
@@ -799,96 +812,182 @@ class _OmniDropHomeState extends State<OmniDropHome> {
               ),
             ),
           ),
-          if (_selectedPeerId != null)
-            Padding(
-              padding: EdgeInsets.only(bottom: mobile ? 104 : 0),
-              child: _selectedRecipientCard(),
-            ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.bottomCenter,
+            child: _selectedRecipientCard(mobile: mobile),
+          ),
           if (!mobile) _dropTarget(),
         ],
       ),
     );
   }
 
-  Widget _selectedRecipientCard() {
-    final peer = _peersForSendTransport
-        .where((item) => item.id == _selectedPeerId)
-        .firstOrNull;
-    if (peer == null) return const SizedBox.shrink();
+  Peer? get _selectedRoutePeer => _selectedPeerId == null
+      ? null
+      : _peersForSendTransport
+          .where((item) => item.id == _selectedPeerId)
+          .firstOrNull;
+
+  /// Bottom action panel for the chosen recipient. On phones it replaces the
+  /// floating "Send files" button, so file picking and sending live in one
+  /// place instead of two stacked controls.
+  Widget _selectedRecipientCard({required bool mobile}) {
+    final peer = _selectedRoutePeer;
+    if (peer == null) return const SizedBox(width: double.infinity);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final fileCount = _sharedFiles.length;
+    final filesLabel = '$fileCount file${fileCount == 1 ? '' : 's'}';
+    final status = _isSending
+        ? (_currentTransferFile == null
+            ? 'Waiting for ${peer.name} to accept…'
+            : '$_currentTransferFile · ${_formatBytes(_currentFileBytesSent)} of ${_formatBytes(_currentFileTotalBytes)} · ${_formatSpeed(_currentBytesPerSecond)}')
+        : _sendFailed
+            ? 'Transfer interrupted. Retry continues where it stopped.'
+            : _isPaused
+                ? 'Paused at ${_formatBytes(_currentFileBytesSent)}.'
+                : fileCount == 0
+                    ? 'Choose the files you want to send.'
+                    : '$filesLabel ready · ${_formatBytes(_queueSizes.fold<int>(0, (sum, size) => sum + (size ?? 0)))}';
+    final sendLabel = _sendFailed
+        ? 'Retry'
+        : _isPaused
+            ? 'Resume'
+            : fileCount == 0
+                ? 'Send'
+                : 'Send $filesLabel';
+
+    final Widget actions;
+    if (_isSending) {
+      actions = Row(children: [
+        Expanded(
+          child: OutlinedButton.icon(
+              onPressed: _pauseRequested ? null : _pauseActiveTransfer,
+              icon: const Icon(Icons.pause),
+              label: const Text('Pause')),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: FilledButton.tonalIcon(
+              onPressed: _cancelRequested ? null : _cancelActiveTransfer,
+              icon: const Icon(Icons.close),
+              label: const Text('Cancel')),
+        ),
+      ]);
+    } else if (mobile && fileCount == 0) {
+      actions = SizedBox(
+        width: double.infinity,
+        child: FilledButton.icon(
+            onPressed: _pickFiles,
+            icon: const Icon(Icons.add),
+            label: const Text('Choose files')),
+      );
+    } else {
+      actions = Row(children: [
+        if (mobile) ...[
+          OutlinedButton.icon(
+              onPressed: _pickFiles,
+              icon: const Icon(Icons.add),
+              label: const Text('Add')),
+          const SizedBox(width: 10),
+        ],
+        Expanded(
+          child: FilledButton.icon(
+              onPressed: fileCount == 0 ? null : () => _sendSelected(peer),
+              icon: Icon(_sendFailed || _isPaused ? Icons.refresh : Icons.send),
+              label: Text(sendLabel, overflow: TextOverflow.ellipsis)),
+        ),
+      ]);
+    }
+
     return Padding(
       padding: const EdgeInsets.only(top: 12),
-      child: Card(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
-            leading:
-                Icon(Icons.send, color: Theme.of(context).colorScheme.primary),
-            title: Text('Sending to ${peer.name}',
-                maxLines: 1, overflow: TextOverflow.ellipsis),
-            subtitle: Text(_sharedFiles.isEmpty
-                ? 'Choose files, then send to this device.'
-                : _sendFailed
-                    ? 'Transfer interrupted. Tap Retry to send again.'
-                    : _isSending
-                        ? (_currentTransferFile == null
-                            ? 'Waiting for ${peer.name} to accept…'
-                            : 'Sending $_currentTransferFile · ${_formatBytes(_currentFileBytesSent)} of ${_formatBytes(_currentFileTotalBytes)} · ${_formatSpeed(_currentBytesPerSecond)}')
-                        : '${_sharedFiles.length} file${_sharedFiles.length == 1 ? '' : 's'} ready to send.'),
-            trailing: _isSending
-                ? OutlinedButton.icon(
-                    onPressed: _cancelActiveTransfer,
-                    icon: const Icon(Icons.close),
-                    label: const Text('Cancel'))
-                : _sharedFiles.isEmpty
-                    ? const Icon(Icons.check_circle_outline)
-                    : FilledButton.icon(
-                        onPressed: () => _sendSelected(peer),
-                        icon: const Icon(Icons.send),
-                        label: Text(_sendFailed ? 'Retry' : 'Send')),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: Row(
-              children: [
-                Icon(
-                  peer.isDirect ? Icons.wifi_tethering : Icons.wifi,
-                  size: 18,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  peer.isDirect
-                      ? 'Transfer route · Wi-Fi Direct'
-                      : 'Transfer route · Same Wi-Fi',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
-            ),
-          ),
-          if (_isSending)
+      child: Material(
+        color: colors.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(22),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 8, 14),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Row(children: [
+              CircleAvatar(
+                radius: 20,
+                backgroundColor: colors.primaryContainer,
+                child: Icon(
+                    switch (peer.kind) {
+                      DeviceKind.phone => Icons.phone_iphone,
+                      DeviceKind.tablet => Icons.tablet_mac,
+                      DeviceKind.browser => Icons.language,
+                      DeviceKind.desktop => Icons.laptop_mac,
+                    },
+                    size: 20,
+                    color: colors.onPrimaryContainer),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(peer.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700)),
+                      Row(children: [
+                        Icon(peer.isDirect ? Icons.wifi_tethering : Icons.wifi,
+                            size: 13, color: colors.primary),
+                        const SizedBox(width: 4),
+                        Text(peer.isDirect ? 'Wi-Fi Direct' : 'Same Wi-Fi',
+                            style: theme.textTheme.bodySmall),
+                      ]),
+                    ]),
+              ),
+              if (peer.trusted)
+                IconButton(
+                    tooltip: 'Chat',
+                    onPressed: () => _openChat(peer),
+                    icon: const Icon(Icons.chat_bubble_outline)),
+              if (!_isSending)
+                IconButton(
+                    tooltip: 'Deselect',
+                    onPressed: () => setState(() => _selectedPeerId = null),
+                    icon: const Icon(Icons.close)),
+            ]),
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              padding: const EdgeInsets.fromLTRB(0, 8, 6, 10),
               child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    LinearProgressIndicator(
-                        value: _currentTransferFile == null
-                            ? null
-                            : _currentFileProgress),
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(status,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                          color: _sendFailed
+                              ? colors.error
+                              : colors.onSurfaceVariant)),
+                  if (_isSending) ...[
+                    const SizedBox(height: 8),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                          minHeight: 6,
+                          value: _currentTransferFile == null
+                              ? null
+                              : _currentFileProgress),
+                    ),
                     const SizedBox(height: 6),
                     Text(_transferEstimateLabel(),
-                        style: Theme.of(context).textTheme.bodySmall),
-                  ]),
-            ),
-          if (peer.trusted)
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: () => _openChat(peer),
-                icon: const Icon(Icons.chat_bubble_outline),
-                label: const Text('Chat'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall),
+                  ],
+                ],
               ),
             ),
-        ]),
+            Padding(padding: const EdgeInsets.only(right: 6), child: actions),
+          ]),
+        ),
       ),
     );
   }
@@ -1901,8 +2000,119 @@ class _OmniDropHomeState extends State<OmniDropHome> {
             leading: const Icon(Icons.qr_code_2),
             title: const Text('Share with a browser'),
             subtitle: const Text('Temporary link and QR code'),
-            onTap: _openBrowserShare)
+            onTap: _openBrowserShare),
+        const Divider(height: 32),
+        if (UpdateService.isSupported)
+          ListTile(
+            leading: Icon(
+                _availableUpdate == null
+                    ? Icons.system_update_alt
+                    : Icons.new_releases_outlined,
+                color: _availableUpdate == null
+                    ? null
+                    : Theme.of(context).colorScheme.primary),
+            title: Text(_updateProgress != null
+                ? 'Downloading ${_availableUpdate?.label ?? 'update'}…'
+                : _availableUpdate == null
+                    ? 'Check for updates'
+                    : 'Update to ${_availableUpdate!.label}'),
+            subtitle: _updateProgress != null
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: LinearProgressIndicator(value: _updateProgress),
+                  )
+                : Text(_checkingUpdate
+                    ? 'Checking GitHub releases…'
+                    : _availableUpdate == null
+                        ? 'Installed: $appVersionLabel'
+                        : 'Installed: $appVersionLabel · Tap to download and install'),
+            trailing: _checkingUpdate
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2))
+                : null,
+            onTap: _checkingUpdate || _updateProgress != null
+                ? null
+                : _availableUpdate == null
+                    ? () => unawaited(_checkForUpdates())
+                    : () => unawaited(_installUpdate()),
+          ),
+        ListTile(
+          leading: const Icon(Icons.info_outline),
+          title: const Text('About OmniDrop'),
+          subtitle: Text('Version $appVersionLabel'),
+          onTap: () => showAboutDialog(
+            context: context,
+            applicationName: 'OmniDrop',
+            applicationVersion: appVersionLabel,
+            applicationIcon: Image.asset('assets/brand/omnidrop_logo.png',
+                width: 48, height: 48),
+            applicationLegalese: releasesPage,
+          ),
+        ),
       ]);
+
+  Future<void> _checkForUpdates({bool silent = false}) async {
+    if (!UpdateService.isSupported || _checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final release = await _updates.checkForUpdate();
+      if (!mounted) return;
+      setState(() => _availableUpdate = release);
+      if (release != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('OmniDrop ${release.label} is available.'),
+          duration: const Duration(seconds: 8),
+          action: SnackBarAction(
+              label: 'Update', onPressed: () => unawaited(_installUpdate())),
+        ));
+      } else if (!silent) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('You have the latest version ($appVersionLabel).')));
+      }
+    } catch (error) {
+      if (!silent && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not check for updates: $error')));
+      }
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _installUpdate() async {
+    final release = _availableUpdate;
+    if (release == null || _updateProgress != null) return;
+    if (_isSending) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Finish the current transfer before updating.')));
+      return;
+    }
+    setState(() => _updateProgress = 0);
+    try {
+      final file = await _updates.download(release, onProgress: (progress) {
+        if (!mounted) return;
+        if (progress == 1 || progress - (_updateProgress ?? 0) >= 0.01) {
+          setState(() => _updateProgress = progress);
+        }
+      });
+      if (!mounted) return;
+      final started = await _updates.install(file);
+      if (!started && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'Allow OmniDrop to install apps, then tap Update again.')));
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Update failed: $error')));
+      }
+    } finally {
+      if (mounted) setState(() => _updateProgress = null);
+    }
+  }
 
   Widget _clipboard() => ListView(padding: const EdgeInsets.all(24), children: [
         const _Brand(),
@@ -2261,8 +2471,6 @@ class _OmniDropHomeState extends State<OmniDropHome> {
         .where((file) => file.path != null)
         .map((file) => File(file.path!))
         .toList());
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Choose a nearby device to begin sending.')));
   }
 
   void _addFiles(List<File> files) {
@@ -2274,9 +2482,15 @@ class _OmniDropHomeState extends State<OmniDropHome> {
       _sharedFiles.addAll(files);
     });
     unawaited(_populateQueueSizes(startIndex, files));
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(
-            '${files.length} file${files.length == 1 ? '' : 's'} added to the queue.')));
+    // The recipient panel already shows the queue; only guide the user when
+    // no device has been chosen yet.
+    if (_selectedRoutePeer == null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(
+            content: Text(
+                '${files.length} file${files.length == 1 ? '' : 's'} added. Tap a nearby device to send.')));
+    }
   }
 
   Future<void> _populateQueueSizes(int startIndex, List<File> files) async {
@@ -2516,9 +2730,6 @@ class _OmniDropHomeState extends State<OmniDropHome> {
         _sendFailed = false;
         _retryTransferId = null;
       });
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content:
-              Text('Selected ${peer.name}. Choose files, then tap Send.')));
       return;
     }
     try {
